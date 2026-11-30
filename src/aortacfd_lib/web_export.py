@@ -385,16 +385,19 @@ def _streamlines(internal, inlet_surface, n_seeds: int, max_length: float, rng: 
     if len(centres) > n_seeds:
         centres = centres[rng.choice(len(centres), n_seeds, replace=False)]
     seeds = pv.PolyData(centres)
-    sl = internal.streamlines_from_source(
-        seeds,
+    kw = dict(
         vectors="U",
         integration_direction="forward",
-        max_time=max_length,
         initial_step_length=0.2,
         max_step_length=0.5,
         terminal_speed=1e-5,
         compute_vorticity=False,
     )
+    # pyvista 0.47 renamed max_time to max_length and rejects the old name; older releases lack the new one.
+    try:
+        sl = internal.streamlines_from_source(seeds, max_length=max_length, **kw)
+    except TypeError:
+        sl = internal.streamlines_from_source(seeds, max_time=max_length, **kw)
     if sl.n_points == 0:
         return []
     pts = np.asarray(sl.points, float)
