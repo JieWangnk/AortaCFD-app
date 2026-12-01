@@ -77,7 +77,7 @@ libs
 {%- endif -%}
 {%- set tawss_settings = hemodynamics.get('tawss_settings', {}) -%}
 {%- set skip_cycles = tawss_settings.get('skip_cycles', 2) -%}
-{%- set time_start = skip_cycles * cardiac_cycle_val -%}
+{%- set time_start = fieldavg_time_start if fieldavg_time_start is defined and fieldavg_time_start is not none else skip_cycles * cardiac_cycle_val -%}
 {%- set periodic_restart = tawss_settings.get('periodicRestart', true) -%}
 {%- set geom = config.get('geometry', {}) -%}
 {%- set inlet_patch = geom.get('inlet_keywords_ordered', 'inlet') -%}

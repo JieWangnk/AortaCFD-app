@@ -54,8 +54,10 @@ except ImportError:
 
 try:
     from ...aortacfd_lib.constants import DEFAULT_NUMBER_OF_CYCLES
+    from ...aortacfd_lib.cycle_period import averaging_start, beat_period, beats_per_table
 except ImportError:
     from aortacfd_lib.constants import DEFAULT_NUMBER_OF_CYCLES
+    from aortacfd_lib.cycle_period import averaging_start, beat_period, beats_per_table
 
 
 class CreateCaseStructureTask(Task):
@@ -927,8 +929,19 @@ class GenerateControlDictTask(Task):
         if purge_write is not None:
             control_dict_template["purgeWrite"] = purge_write
 
+        # endTime and purgeWrite count inlet-table periods; the averaging window counts beats.
+        beat = beat_period(self.config, table_period=cardiac_cycle)
+        _, table_msg = beats_per_table(cardiac_cycle, beat)
+        if table_msg:
+            logger.warning(table_msg)
+        skip_cycles = self.config.get("hemodynamics", {}).get("tawss_settings", {}).get("skip_cycles", 2)
+        time_start, start_msg = averaging_start(skip_cycles, beat, final_end_time)
+        if start_msg:
+            logger.warning(start_msg)
+        logger.info(f"Averaging: beat {beat}s, fieldAverage timeStart {time_start}s, restartPeriod {beat}s")
+
         writer = SimulationSetup(config=self.config, case_directory=context["case_directory"])
-        writer.write_controlDict(final_control_dict=control_dict_template, cardiac_cycle=cardiac_cycle)
+        writer.write_controlDict(final_control_dict=control_dict_template, cardiac_cycle=beat, time_start=time_start)
 
         return True
 

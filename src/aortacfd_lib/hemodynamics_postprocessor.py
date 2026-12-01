@@ -26,6 +26,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass, field
 
+try:
+    from .cycle_period import beat_period
+except ImportError:
+    from aortacfd_lib.cycle_period import beat_period
+
 from .constants import PA_TO_MMHG, BLOOD_DENSITY_DEFAULT
 
 _TRAPEZOID = getattr(np, "trapezoid", None) or np.trapz  # numpy 2 renamed trapz
@@ -72,6 +77,9 @@ class HemodynamicsResults:
     # Peak systole information
     peak_systole_time: float = 0.0  # Time of peak inlet flow
     peak_systole_detected: bool = False
+    wss_time: Optional[float] = None  # saved time the WSS max/mean/p95/p99 values are read from
+    avg_beats: int = 0  # whole beats in the TAWSS/OSI/RRT window (0 = all saved times after skip_cycles)
+    avg_window: Optional[Tuple[float, float]] = None  # first and last saved time in that window
 
     # Flag: True if TAWSS was computed as |<tau>| (magnitude of mean) rather
     # than proper <|tau|> (mean of magnitudes). The approximation can introduce
@@ -143,8 +151,8 @@ class HemodynamicsPostProcessor:
         self.inlet_type = inlet_config.get("type", "CONSTANT").upper()
         self.is_pulsatile = self.inlet_type in ["TIMEVARYING", "WOMERSLEY", "MAPPED_PROFILE", "MRI"]
 
-        # Get cardiac cycle
-        self.cardiac_cycle = config.get("cardiac_cycle", 0.8)
+        # Beat period (one heartbeat): simulation_control.cardiac_cycle_period, else cardiac_cycle, else 0.8 s
+        self.cardiac_cycle = beat_period(config)
 
         # Get geometry info
         geom = config.get("geometry", {})
@@ -207,19 +215,9 @@ class HemodynamicsPostProcessor:
         if not self.is_pulsatile:
             return
 
-        # Try to find flowrate.csv in boundaryData
-        flowrate_file = None
-        boundary_data_dir = self.case_dir / "constant" / "boundaryData"
-        if boundary_data_dir.exists():
-            for inlet_dir in boundary_data_dir.iterdir():
-                if "inlet" in inlet_dir.name.lower():
-                    candidate = inlet_dir / "flowrate.csv"
-                    if candidate.exists():
-                        flowrate_file = candidate
-                        break
-
+        flowrate_file = self._find_inlet_csv()
         if flowrate_file is None:
-            self.log.debug("flowrate.csv not found, peak systole detection skipped")
+            self.log.warning("CHECK: inlet flow CSV not found in constant/boundaryData; peak systole not detected")
             return
 
         try:
@@ -244,8 +242,8 @@ class HemodynamicsPostProcessor:
                 # Find time of maximum flow (within first cardiac cycle)
                 times = np.array(times)
                 flowrates = np.array(flowrates)
-                # Consider only first cardiac cycle for peak detection
-                cycle_mask = times <= self.cardiac_cycle
+                # Consider only the first beat (the table may hold several beats)
+                cycle_mask = times - times[0] <= self.cardiac_cycle
                 if np.any(cycle_mask):
                     cycle_times = times[cycle_mask]
                     cycle_flows = flowrates[cycle_mask]
@@ -256,6 +254,25 @@ class HemodynamicsPostProcessor:
 
         except Exception as e:
             self.log.warning(f"Failed to detect peak systole: {e}")
+
+    def _find_inlet_csv(self) -> Optional[Path]:
+        """Inlet flow table copied by setup: the configured csv_file, else flowrate.csv, else the only CSV."""
+        boundary_data_dir = self.case_dir / "constant" / "boundaryData"
+        if not boundary_data_dir.exists():
+            return None
+        inlet_cfg = self.config.get("inlet", {}) or self.config.get("boundary_conditions", {}).get("inlet", {})
+        names = [n for n in (inlet_cfg.get("csv_file"), "flowrate.csv") if n]
+        inlet_dirs = sorted(d for d in boundary_data_dir.iterdir() if d.is_dir() and "inlet" in d.name.lower())
+        for inlet_dir in inlet_dirs:
+            for name in names:
+                candidate = inlet_dir / Path(name).name
+                if candidate.exists():
+                    return candidate
+        for inlet_dir in inlet_dirs:
+            csvs = sorted(inlet_dir.glob("*.csv"))
+            if len(csvs) == 1:
+                return csvs[0]
+        return None
 
     def compute_all(self) -> HemodynamicsResults:
         """
@@ -335,6 +352,38 @@ class HemodynamicsPostProcessor:
         time_dirs = self._get_time_directories()
         return time_dirs[-1] if time_dirs else None
 
+    def _wss_time_dir(self, results: HemodynamicsResults) -> Optional[Path]:
+        """Saved time for the instantaneous WSS values.
+
+        Steady flow: the latest time. Pulsatile flow with a detected peak: the saved time nearest to
+        peak systole in the last beat that contains it. Without a peak: the latest time, with a CHECK.
+        """
+        dirs = [d for d in self._get_time_directories() if (d / "wallShearStress").exists()]
+        if not dirs:
+            return self._get_latest_time()
+        if not self.is_pulsatile:
+            return dirs[-1]
+        T = self.cardiac_cycle
+        if not results.peak_systole_detected or not T or T <= 0:
+            self.log.warning(
+                f"CHECK: peak systole unknown; instantaneous WSS read at the latest time {dirs[-1].name} s"
+            )
+            return dirs[-1]
+        times = np.array([float(d.name) for d in dirs])
+        phase = results.peak_systole_time % T
+        target = np.floor(times[-1] / T) * T + phase
+        if target > times[-1] + 1e-9:
+            target -= T
+        k = int(np.argmin(np.abs(times - target)))
+        gap = abs(times[k] - target)
+        if target < 0 or gap > 0.05 * T:
+            self.log.warning(
+                f"CHECK: no saved time near peak systole (wanted {target:.4f} s, nearest {times[k]:.4f} s); "
+                "lower writeInterval to resolve the peak"
+            )
+        self.log.info(f"Instantaneous WSS read at t = {times[k]:.4f} s (peak systole in the last beat)")
+        return dirs[k]
+
     def _compute_steady_wss(self, results: HemodynamicsResults) -> None:
         """Compute steady-state WSS metrics from latest time step.
 
@@ -342,9 +391,10 @@ class HemodynamicsPostProcessor:
         with dimensions [0 2 -2 0 0 0 0] = m²/s² (τ/ρ).
         We multiply by density to get true WSS in Pa.
         """
-        latest = self._get_latest_time()
+        latest = self._wss_time_dir(results)
         if not latest:
             return
+        results.wss_time = float(latest.name)
 
         wss_file = latest / "wallShearStress"
         if not wss_file.exists():
@@ -366,6 +416,30 @@ class HemodynamicsPostProcessor:
                 )
         except Exception as e:
             self.log.error(f"Failed to compute WSS: {e}")
+
+    def _whole_beat_window(self, dirs: List[Path], results: HemodynamicsResults) -> List[Path]:
+        """Saved times covering the largest whole number of beats that ends at the last saved time.
+
+        One frame per phase: the frame exactly one window before the end is left out, so a plain mean of
+        equally spaced frames is a time average. With less than one beat saved, all frames are used.
+        """
+        T = self.cardiac_cycle
+        if len(dirs) < 3 or not T or T <= 0:
+            return dirs
+        times = np.array([float(d.name) for d in dirs])
+        dt = float(np.median(np.diff(times)))
+        n = int(np.floor((times[-1] - times[0] + 0.5 * dt) / T))
+        if n < 1:
+            self.log.warning(f"CHECK: saved times span less than one beat ({T} s); averaging all {len(dirs)} frames")
+            return dirs
+        lo = times[-1] - n * T + 0.5 * dt
+        window = [d for d, t in zip(dirs, times) if t > lo]
+        results.avg_beats = n
+        results.avg_window = (float(window[0].name), float(window[-1].name))
+        self.log.info(
+            f"TAWSS/OSI/RRT averaged over {n} beat(s): {len(window)} frames, t = {window[0].name}..{window[-1].name} s"
+        )
+        return window
 
     def _compute_tawss_osi_rrt(self, results: HemodynamicsResults) -> None:
         """
@@ -420,12 +494,6 @@ class HemodynamicsPostProcessor:
             results.tawss_max = float(np.max(tawss))
             results.tawss_mean = float(np.mean(tawss))
             results.tawss_is_approximate = True
-            self.log.warning(
-                "TAWSS computed as |<tau>| (magnitude of time-averaged WSS vector). "
-                "Proper TAWSS = <|tau|> (mean of magnitudes) requires individual "
-                "wallShearStress fields at each time step. Approximation error can "
-                "be 5-20%% in regions with oscillatory flow."
-            )
 
             # For OSI, we need the time-averaged magnitude as well
             # OSI = 0.5 * (1 - |mean(WSS)| / TAWSS_proper)
@@ -434,9 +502,12 @@ class HemodynamicsPostProcessor:
             # Compute WSS magnitude at each saved time step and average.
             # Also cache the per-snapshot spatial-mean |WSS| keyed by time so the
             # convergence diagnostic can reuse it instead of re-reading every field.
+            # Both averages in OSI must cover the same saved times: whole beats only.
+            frame_dirs = self._whole_beat_window(valid_dirs, results)
             wss_mags = []
+            wss_vec_sum = None
             wss_spatial_mean_by_time = {}
-            for d in valid_dirs:
+            for d in frame_dirs:
                 wss_file = d / "wallShearStress"
                 if wss_file.exists():
                     wss_vec = self._read_vector_field(wss_file)
@@ -444,6 +515,7 @@ class HemodynamicsPostProcessor:
                         # Multiply by density for Pa
                         mag = np.linalg.norm(wss_vec, axis=1) * BLOOD_DENSITY_DEFAULT
                         wss_mags.append(mag)
+                        wss_vec_sum = wss_vec.copy() if wss_vec_sum is None else wss_vec_sum + wss_vec
                         wss_spatial_mean_by_time[float(d.name)] = float(np.mean(mag))
                     else:
                         self.log.warning(f"Failed to read wallShearStress from {d.name}, skipping timestep")
@@ -451,6 +523,8 @@ class HemodynamicsPostProcessor:
             if wss_mags:
                 # Proper TAWSS = time average of magnitudes (already in Pa)
                 tawss_proper = np.mean(wss_mags, axis=0)
+                # |time-averaged vector| from the same frames, so OSI compares like with like
+                tawss = np.linalg.norm(wss_vec_sum / len(wss_mags), axis=1) * BLOOD_DENSITY_DEFAULT
 
                 # OSI = 0.5 * (1 - |mean(WSS_vec)| / mean(|WSS_vec|))
                 #   tawss[i]        = |mean(WSS_vec)|  (magnitude of time-averaged vector, line ~383)
@@ -503,6 +577,11 @@ class HemodynamicsPostProcessor:
                 # 3-cycle run (where only one post-skip cycle exists). Reuses the
                 # spatial means already computed above for post-skip dirs.
                 self._check_cycle_convergence(results, time_dirs, wss_spatial_mean_by_time)
+            else:
+                self.log.warning(
+                    "CHECK: no wallShearStress frames in the averaging window; TAWSS is |<tau>| (magnitude of the "
+                    "time-averaged vector), which can be 5-20% low where flow reverses, and OSI/RRT are not computed."
+                )
 
             self.log.info(
                 f"TAWSS: max={results.tawss_max:.4f}, p99={results.tawss_p99:.4f}, mean={results.tawss_mean:.4f} Pa"
@@ -1038,6 +1117,8 @@ boundaryField
             f.write("-" * 70 + "\n")
             f.write("WALL SHEAR STRESS (WSS) - Peak Systole\n")
             f.write("-" * 70 + "\n")
+            if results.wss_time is not None:
+                f.write(f"  Read at t =     {results.wss_time:.4f} s\n")
             f.write(f"  Maximum:        {results.wss_max:.4f} Pa\n")
             f.write(f"  99th Percentile:{results.wss_p99:.4f} Pa  (robust descriptor)\n")
             f.write(f"  95th Percentile:{results.wss_p95:.4f} Pa\n")
@@ -1060,6 +1141,9 @@ boundaryField
                 f.write("-" * 70 + "\n")
                 f.write("TIME-AVERAGED METRICS (Pulsatile Flow)\n")
                 f.write("-" * 70 + "\n")
+                if results.avg_window:
+                    t0, t1 = results.avg_window
+                    f.write(f"  Window:               {results.avg_beats} beat(s), t = {t0:.4f}..{t1:.4f} s\n")
                 f.write(f"  TAWSS Maximum:        {results.tawss_max:.4f} Pa\n")
                 f.write(f"  TAWSS 99th Percentile:{results.tawss_p99:.4f} Pa  (robust descriptor)\n")
                 f.write(f"  TAWSS 95th Percentile:{results.tawss_p95:.4f} Pa\n")
@@ -1262,6 +1346,9 @@ boundaryField
                 "is_pulsatile": results.is_pulsatile,
                 "cardiac_cycle_s": results.cardiac_cycle,
                 "peak_systole_time_s": results.peak_systole_time if results.peak_systole_detected else None,
+                "wss_time_s": results.wss_time,
+                "avg_beats": results.avg_beats,
+                "avg_window_s": list(results.avg_window) if results.avg_window else None,
                 "tawss_status": results.tawss_status,
             },
             "qoi": {

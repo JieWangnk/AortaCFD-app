@@ -22,13 +22,14 @@ class SimulationSetup:
         )
         self.version_adapter = OFVersionAdapter(self.config["openfoam_version"])
 
-    def write_controlDict(self, final_control_dict: dict, cardiac_cycle: float = None):
+    def write_controlDict(self, final_control_dict: dict, cardiac_cycle: float = None, time_start: float = None):
         """
         Writes the controlDict file using a finalized dictionary passed from a workflow task.
 
         Args:
             final_control_dict: Dictionary of controlDict settings
-            cardiac_cycle: Cardiac cycle duration in seconds (for TAWSS averaging settings)
+            cardiac_cycle: Beat period in seconds (fieldAverage restartPeriod and default timeStart)
+            time_start: fieldAverage timeStart in seconds; when None the template uses skip_cycles x cardiac_cycle
         """
         template = self.jinja_env.get_template("controlDict.tpl")
 
@@ -51,6 +52,7 @@ class SimulationSetup:
             "controlDict": final_control_dict,
             "config": self.config,
             "cardiac_cycle": cardiac_cycle,  # Pass actual cardiac cycle to template
+            "fieldavg_time_start": time_start,
             "template_vars": self.config.get("template_vars", {}),
             "openfoam_version": self.config.get("openfoam_version", "8"),
             "openfoam_major_version": self.config.get("openfoam_major_version", 8),
