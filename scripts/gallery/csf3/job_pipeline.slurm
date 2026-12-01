@@ -11,6 +11,9 @@
 # The core count in the config (nProcessors, subdomains) must equal -n.
 # A watchdog stops the run when the solver time step collapses (deltaT under 1e-8 s) or the
 # solver time does not advance for 30 minutes, so a dead run does not hold the node to its limit.
+# It also stops a run that makes fewer than 300 solver steps in its first hour: on a healthy node the
+# G3ext meshes make thousands (mid: about 270 a minute on 8 cores), while a slow shared node made
+# about 10 an hour (fine, node4078, 30 Nov 2026) and used up the whole time limit.
 #SBATCH -p multicore
 #SBATCH -o slurm/%x_%j.log
 
@@ -32,13 +35,23 @@ STEPS=case,mesh,boundary,solver,reconstruct,hemodynamics
 EXTRA=()
 if [ -n "$END" ]; then STEPS=case,mesh,boundary,solver; EXTRA=(--end-time "$END"); RUN=${RUN}_test; fi
 echo "node $(hostname) cores ${SLURM_NTASKS} start $(date) run $CASE/$RUN config $CFG"
+echo "cpus allowed $(taskset -cp $$ 2>/dev/null | awk -F': ' '{print $2}') load $(cut -d' ' -f1-3 /proc/loadavg)"
 
 SOLVERLOG=$APPDIR/output/$CASE/$RUN/openfoam/logs/log.solver
 watchdog() {
-    local last="" same=0
+    local last="" same=0 polls=0
     while sleep 120; do
         [ -f "$SOLVERLOG" ] || continue
+        polls=$((polls + 1))
         local dt t
+        if [ "$polls" -eq 30 ]; then
+            local steps
+            steps=$(grep -c '^Time =' "$SOLVERLOG")
+            echo "solver steps in first hour: $steps"
+            if [ "$steps" -lt 300 ]; then
+                echo "WATCHDOG: only $steps steps in the first hour (slow node), stopping $(date)"; kill -TERM -- "-$PY"; return
+            fi
+        fi
         dt=$(grep -E '^deltaT' "$SOLVERLOG" | tail -1 | awk '{print $3}')
         t=$(grep -E '^Time =' "$SOLVERLOG" | tail -1 | awk '{print $3}')
         if [ -n "$dt" ] && awk -v d="$dt" 'BEGIN{exit !(d < 1e-8)}'; then
