@@ -14,6 +14,12 @@
 # It also stops a run that makes fewer than 300 solver steps in its first hour: on a healthy node the
 # G3ext meshes make thousands (mid: about 270 a minute on 8 cores), while a slow shared node made
 # about 10 an hour (fine, node4078, 30 Nov 2026) and used up the whole time limit.
+# The watchdog ends once the solver log prints End: reconstruction of the fine and finest meshes takes
+# longer than 30 minutes, and the stuck-time check stopped both after the solver had finished (1-2 Dec 2026).
+#
+# To finish a run whose solver is done, set STEPS, for example
+#   sbatch ... --export=ALL,STEPS=reconstruct,hemodynamics scripts/gallery/csf3/job_pipeline.slurm G3ext RUN CFG
+# The run folder is reused (same run name); the case step, which clears the folder, is left out.
 #SBATCH -p multicore
 #SBATCH -o slurm/%x_%j.log
 
@@ -31,7 +37,7 @@ source "$APPDIR/../venv/bin/activate"
 export FOAM_USER_LIBBIN=$APPDIR/../lib
 export LD_LIBRARY_PATH=$FOAM_USER_LIBBIN:$LD_LIBRARY_PATH
 
-STEPS=case,mesh,boundary,solver,reconstruct,hemodynamics
+STEPS=${STEPS:-case,mesh,boundary,solver,reconstruct,hemodynamics}
 EXTRA=()
 if [ -n "$END" ]; then STEPS=case,mesh,boundary,solver; EXTRA=(--end-time "$END"); RUN=${RUN}_test; fi
 echo "node $(hostname) cores ${SLURM_NTASKS} start $(date) run $CASE/$RUN config $CFG"
@@ -42,6 +48,7 @@ watchdog() {
     local last="" same=0 polls=0
     while sleep 120; do
         [ -f "$SOLVERLOG" ] || continue
+        grep -qx 'End' "$SOLVERLOG" && { echo "solver finished, watchdog off $(date)"; return; }
         polls=$((polls + 1))
         local dt t
         if [ "$polls" -eq 30 ]; then
