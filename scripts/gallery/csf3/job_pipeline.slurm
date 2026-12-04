@@ -17,9 +17,11 @@
 # The watchdog ends once the solver log prints End: reconstruction of the fine and finest meshes takes
 # longer than 30 minutes, and the stuck-time check stopped both after the solver had finished (1-2 Dec 2026).
 #
-# To finish a run whose solver is done, set STEPS, for example
-#   sbatch ... --export=ALL,STEPS=reconstruct,hemodynamics scripts/gallery/csf3/job_pipeline.slurm G3ext RUN CFG
-# The run folder is reused (same run name); the case step, which clears the folder, is left out.
+# To finish a run whose solver is done, set STEPS in the submitting shell, for example
+#   STEPS=reconstruct,hemodynamics sbatch ... scripts/gallery/csf3/job_pipeline.slurm G3ext RUN CFG
+# (sbatch passes the shell environment by default.) Do not put STEPS in --export=ALL,STEPS=a,b: sbatch splits
+# that list at every comma, so STEPS arrives as "a" only (the 3 Dec finish jobs ran reconstruct and skipped
+# hemodynamics this way). The run folder is reused (same run name); the case step, which clears the folder, is left out.
 #SBATCH -p multicore
 #SBATCH -o slurm/%x_%j.log
 
