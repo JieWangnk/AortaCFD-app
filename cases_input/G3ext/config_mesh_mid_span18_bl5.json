@@ -1,0 +1,101 @@
+{
+  "case_info": {
+    "patient_id": "synthetic",
+    "description": "Branched arch, 65 % coarctation, pulsatile, 3-element Windkessel outlets; branch ends extended to axis-aligned caps; mesh study, 18 cells across the inlet; fixed absolute wall layers (5 layers, final 0.30 mm, ratio 1.25, first 0.12 mm) at every level",
+    "source": "G3 mesh study (csf3, Nov 2026); geometry G3 with the three branch outlets extended by scripts/gallery/arch/extend_outlets.py (bend radius 3 D, straight 2 D); else as G3 config_gallery_wk_pulsatile.json except the cells across the span and the core count"
+  },
+  "physics": {
+    "model": "laminar",
+    "transport_properties": {
+      "rho": 1060,
+      "nu": 3.7736e-06,
+      "_comment": "Standard blood: rho=1060 kg/m\u00b3, mu=0.004 Pa\u00b7s \u2192 nu=3.77e-6 m\u00b2/s"
+    }
+  },
+  "numerics": {
+    "profile": "standard",
+    "correctors": {
+      "nNonOrthogonalCorrectors": 1
+    }
+  },
+  "mesh": {
+    "boundary_layers": {
+      "enabled": true,
+      "num_layers": 5,
+      "expansion_ratio": 1.25,
+      "final_layer_thickness": 0.0003,
+      "min_thickness": 3e-05,
+      "relativeSizes": false,
+      "_comment": "Absolute sizes in metres, same at all four levels (Dec 2026 rerun). First layer 0.3/1.25^4 = 0.123 mm, stack 1.01 mm, about the Stokes layer sqrt(2 nu/omega) = 1.0 mm. The Nov 2026 runs used relative sizes, so the wall cell shrank with the mesh and the share of wall faces with layers was 65, 70, 80 and 81 % at the four levels (wall faces carrying a layer cell)."
+    },
+    "SNAPPY_SETTINGS": {
+      "parallel": true,
+      "nProcessors": 8,
+      "mesh_strategy": "adaptive_span",
+      "cells_across_span": 18,
+      "span_refinement_level": 1,
+      "surfaceRefinementLevels": [
+        1,
+        1
+      ],
+      "featureLevel": 1,
+      "nSmoothThickness": 10,
+      "nSmoothNormals": 3,
+      "nSmoothSurfaceNormals": 1,
+      "maxFaceThicknessRatio": 0.5,
+      "maxThicknessToMedialRatio": 0.3,
+      "minMedianAxisAngle": 90,
+      "addLayers_nRelaxIter": 10,
+      "_comment_layers": "Layer smoothing settings (4 Dec 2026 tests on G3ext). Share of wall faces with layers in the csf3 runs (Dec 2026), coarse/mid/fine/finest: whole wall 75 / 89 / 98 / 99 %; within 6 mm of the narrowest section (z = 22 mm) 30 / 70 / 89 / 98 %. Looser minDeterminant and extra snapping gave no gain."
+    }
+  },
+  "geometry": {
+    "inlet_keywords_ordered": "inlet",
+    "outlet_keywords_ordered": [
+      "outlet1",
+      "outlet2",
+      "outlet3",
+      "outlet4"
+    ],
+    "wall_keywords_ordered": "wall_aorta",
+    "scale_factor": 0.001,
+    "_comment": "Blender geometry in mm, scale 0.001 to meters. outlet1=descending, outlet2-4=branches"
+  },
+  "boundary_conditions": {
+    "inlet": {
+      "type": "TIMEVARYING",
+      "csv_file": "G3_flowrate.csv",
+      "data_type": "flowrate",
+      "profile": "parabolic"
+    },
+    "outlets": {
+      "type": "3EWINDKESSEL",
+      "windkessel_settings": {
+        "systolic_pressure": 120,
+        "diastolic_pressure": 80,
+        "venous_pressure": 0,
+        "methodology": "murray_law_automatic",
+        "tau": 1.0,
+        "initial_pressure_method": "map",
+        "enable_stabilization": true,
+        "betaT": 0.3,
+        "betaN": 1.0,
+        "_comment_betaN": "betaN 1.0 clamps the normal velocity on backflow faces (inletOutlet-like). With betaN 0 the middle branch of G3 ran away when its flow reversed in late systole (20 Nov 2026 gallery run)."
+      }
+    },
+    "walls": {
+      "type": "no_slip"
+    }
+  },
+  "simulation_control": {
+    "cardiac_cycle_period": 0.857,
+    "number_of_cycles": 2,
+    "writeInterval": 0.01714,
+    "keep_last_cycles": 1
+  },
+  "run_settings": {
+    "solution_type": "parallel",
+    "subdomains": 8,
+    "decomposition_method": "scotch"
+  }
+}
